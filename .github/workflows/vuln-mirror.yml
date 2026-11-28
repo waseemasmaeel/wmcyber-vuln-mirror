@@ -4,9 +4,10 @@
 # Secrets (Settings > Secrets and variables > Actions):
 #   MIRROR_SIGN_KEY      المفتاح السري للتوقيع (ناتج mirror-keygen.php) - لا يُوضع في أي ملف
 #   R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ACCOUNT_ID   مفاتيح R2 بصلاحية الكتابة على هذه الحاوية فقط
-#   WORDFENCE_API_KEY    اختياري، حسب إصدار التغذية
+#   WORDFENCE_API_KEY    مطلوب (التغذية v3 تشترط مفتاحًا مجانيًا من wordfence.com > Account > Integrations)
 # Variables:
-#   FEED_URL             عنوان تغذية Wordfence Intelligence (راجع وثائقهم للإصدار الحالي)
+#   FEED_URL             https://www.wordfence.com/api/intelligence/v3/vulnerabilities/production
+#                        (الإصداران v1 و v2 أُوقفا في 9 مارس 2026)
 #   R2_BUCKET            اسم الحاوية
 #   R2_PREFIX            مثل wordfence  (ينتج <نطاقك>/wordfence/manifest.json)
 #   R2_PUBLIC_HOST       نطاق القراءة العامة المخصص للحاوية (بدون https://)
@@ -34,9 +35,10 @@ jobs:
           FEED_URL: ${{ vars.FEED_URL }}
           WF_KEY: ${{ secrets.WORDFENCE_API_KEY }}
         run: |
-          H=()
-          [ -n "$WF_KEY" ] && H=(-H "Authorization: Bearer $WF_KEY")
-          curl -fsS --retry 3 --max-time 300 "${H[@]}" -o feed.json "$FEED_URL"
+          test -n "$WF_KEY" || { echo "WORDFENCE_API_KEY secret is required (feed v3)"; exit 1; }
+          # بدون --retry عمدًا: حدود الاستخدام غير معلنة وقد تعطي 429، وإعادة الطلب قد تعلّق المفتاح.
+          # عند الفشل ننتظر التشغيل المجدول التالي (بعد 12 ساعة). ولا تشغّل الـ workflow يدويًا متتابعًا.
+          curl -fsS --max-time 300 -H "Authorization: Bearer $WF_KEY" -o feed.json "$FEED_URL"
           test "$(stat -c %s feed.json)" -gt 1000000 || { echo "feed suspiciously small"; exit 1; }
       - name: Previous state (seq + rows) from R2
         env:
