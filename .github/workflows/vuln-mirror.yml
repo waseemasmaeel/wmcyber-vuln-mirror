@@ -1,0 +1,93 @@
+# ضعه في المستودع الخاص: .github/workflows/vuln-mirror.yml
+# وانسخ إلى جذر المستودع: tools/mirror/build-mirror.php (ولا يلزم غيره).
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   MIRROR_SIGN_KEY      المفتاح السري للتوقيع (ناتج mirror-keygen.php) - لا يُوضع في أي ملف
+#   R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ACCOUNT_ID   مفاتيح R2 بصلاحية الكتابة على هذه الحاوية فقط
+#   WORDFENCE_API_KEY    اختياري، حسب إصدار التغذية
+# Variables:
+#   FEED_URL             عنوان تغذية Wordfence Intelligence (راجع وثائقهم للإصدار الحالي)
+#   R2_BUCKET            اسم الحاوية
+#   R2_PREFIX            مثل wordfence  (ينتج <نطاقك>/wordfence/manifest.json)
+#   R2_PUBLIC_HOST       نطاق القراءة العامة المخصص للحاوية (بدون https://)
+name: vuln-mirror
+on:
+  schedule:
+    - cron: '17 */12 * * *'
+  workflow_dispatch: {}
+concurrency: vuln-mirror
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: sodium, sqlite3, zlib, mbstring
+          ini-values: memory_limit=2G
+      - name: Download feed
+        env:
+          FEED_URL: ${{ vars.FEED_URL }}
+          WF_KEY: ${{ secrets.WORDFENCE_API_KEY }}
+        run: |
+          H=()
+          [ -n "$WF_KEY" ] && H=(-H "Authorization: Bearer $WF_KEY")
+          curl -fsS --retry 3 --max-time 300 "${H[@]}" -o feed.json "$FEED_URL"
+          test "$(stat -c %s feed.json)" -gt 1000000 || { echo "feed suspiciously small"; exit 1; }
+      - name: Previous state (seq + rows) from R2
+        env:
+          R2_BASE: https://${{ vars.R2_PUBLIC_HOST }}/${{ vars.R2_PREFIX }}
+        run: |
+          # 200 => نقرأ الحالة السابقة. 404 => أول تشغيل فعلي. أي شيء آخر => نوقف التشغيل.
+          # لا نفترض "أول تشغيل" عند خطأ شبكة: كان سيُنشر seq=1 فيرفضه العملاء (rollback)
+          # ويتعطل حارس التقلّص أيضًا.
+          CODE=$(curl -s -o prev.json -w '%{http_code}' --retry 3 --retry-all-errors --max-time 20 "$R2_BASE/manifest.json" || true)
+          if [ "$CODE" = "200" ]; then
+            PREV_SEQ=$(php -r '$j = json_decode(file_get_contents("prev.json"), true); echo is_array($j) ? (int) ($j["seq"] ?? 0) : 0;')
+            PREV_ROWS=$(php -r '$j = json_decode(file_get_contents("prev.json"), true); echo is_array($j) ? (int) ($j["rows"] ?? 0) : 0;')
+            if [ "$PREV_SEQ" -lt 1 ]; then
+              echo "previous manifest is unreadable or has an invalid seq: refusing to publish"; exit 1
+            fi
+          elif [ "$CODE" = "404" ]; then
+            PREV_SEQ=0; PREV_ROWS=0
+          else
+            echo "cannot read previous manifest (HTTP $CODE): refusing to publish"; exit 1
+          fi
+          echo "PREV_SEQ=$PREV_SEQ" >> $GITHUB_ENV
+          echo "PREV_ROWS=$PREV_ROWS" >> $GITHUB_ENV
+      - name: Build + sign
+        env:
+          MIRROR_SIGN_KEY: ${{ secrets.MIRROR_SIGN_KEY }}
+        run: |
+          SEQ=$((PREV_SEQ + 1))
+          php tools/mirror/build-mirror.php --feed=feed.json --out=dist --seq=$SEQ | tee build.json
+          # حارس تقلّص: لا ننشر مرآة أصغر من 80% من السابقة (تغذية مبتورة أو معطوبة)
+          ROWS=$(php -r 'echo json_decode(file_get_contents("build.json"), true)["rows"];')
+          if [ "$PREV_ROWS" -gt 0 ] && [ $((ROWS * 100)) -lt $((PREV_ROWS * 80)) ]; then
+            echo "rows dropped from $PREV_ROWS to $ROWS: refusing to publish"; exit 1
+          fi
+          echo "SEQ=$SEQ" >> $GITHUB_ENV
+      - name: Publish to R2 (data first, manifest + signature last)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # احترازي: إصدارات AWS CLI الحديثة تضيف checksum افتراضيًا وقد ترفضه R2 أحيانًا
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          EP: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          B: s3://${{ vars.R2_BUCKET }}/${{ vars.R2_PREFIX }}
+        run: |
+          TS=$(date -u +%Y%m%dT%H%MZ)
+          # أرشيف بتاريخ ورقم (للرجوع عند أي خلل)
+          aws s3 cp dist/vulns.sqlite.gz   "$B/snapshots/$TS-seq$SEQ/vulns.sqlite.gz"   --endpoint-url "$EP"
+          aws s3 cp dist/manifest.json     "$B/snapshots/$TS-seq$SEQ/manifest.json"     --endpoint-url "$EP"
+          aws s3 cp dist/manifest.json.sig "$B/snapshots/$TS-seq$SEQ/manifest.json.sig" --endpoint-url "$EP"
+          # الحالي: البيانات أولًا ثم manifest ثم التوقيع (العميل يرفض أي تباين مؤقت ويعيد المحاولة)
+          aws s3 cp dist/vulns.sqlite.gz   "$B/vulns.sqlite.gz"   --endpoint-url "$EP" --cache-control "public, max-age=600"
+          aws s3 cp dist/manifest.json     "$B/manifest.json"     --endpoint-url "$EP" --cache-control "no-cache" --content-type application/json
+          aws s3 cp dist/manifest.json.sig "$B/manifest.json.sig" --endpoint-url "$EP" --cache-control "no-cache" --content-type text/plain
