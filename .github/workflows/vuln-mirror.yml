@@ -10,7 +10,7 @@
 #                        (الإصداران v1 و v2 أُوقفا في 9 مارس 2026)
 #   R2_BUCKET            اسم الحاوية
 #   R2_PREFIX            مثل wordfence  (ينتج <نطاقك>/wordfence/manifest.json)
-#   R2_PUBLIC_HOST       نطاق القراءة العامة المخصص للحاوية (بدون https://)
+#   (R2_PUBLIC_HOST لم يعد مستخدمًا هنا: الـ workflow يقرأ ويكتب عبر S3 API. النطاق العام تحتاجه الإضافة فقط)
 name: vuln-mirror
 on:
   schedule:
@@ -42,22 +42,31 @@ jobs:
           test "$(stat -c %s feed.json)" -gt 1000000 || { echo "feed suspiciously small"; exit 1; }
       - name: Previous state (seq + rows) from R2
         env:
-          R2_BASE: https://${{ vars.R2_PUBLIC_HOST }}/${{ vars.R2_PREFIX }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          EP: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          BUCKET: ${{ vars.R2_BUCKET }}
+          KEY: ${{ vars.R2_PREFIX }}/manifest.json
         run: |
-          # 200 => نقرأ الحالة السابقة. 404 => أول تشغيل فعلي. أي شيء آخر => نوقف التشغيل.
-          # لا نفترض "أول تشغيل" عند خطأ شبكة: كان سيُنشر seq=1 فيرفضه العملاء (rollback)
-          # ويتعطل حارس التقلّص أيضًا.
-          CODE=$(curl -s -o prev.json -w '%{http_code}' --retry 3 --retry-all-errors --max-time 20 "$R2_BASE/manifest.json" || true)
-          if [ "$CODE" = "200" ]; then
+          # نقرأ الحالة السابقة من الحاوية مباشرة عبر S3 API (لا عبر النطاق العام): لا نعتمد على
+          # جدار/حماية Cloudflare أمام النطاق ولا على كاش الحافة.
+          # المفتاح موجود => نقرأه. غائب (قائمة فارغة) => أول تشغيل فعلي. أي خطأ => نوقف التشغيل
+          # (لا نفترض "أول تشغيل" عند خطأ: كان سيُنشر seq=1 فيرفضه العملاء كـ rollback ويتعطل حارس التقلّص).
+          COUNT=$(aws s3api list-objects-v2 --endpoint-url "$EP" --bucket "$BUCKET" --prefix "$KEY" --max-keys 1 --query 'length(Contents || `[]`)' --output text) \
+            || { echo "cannot list the R2 bucket: refusing to publish"; exit 1; }
+          if [ "$COUNT" = "0" ]; then
+            PREV_SEQ=0; PREV_ROWS=0
+          else
+            aws s3 cp "s3://$BUCKET/$KEY" prev.json --endpoint-url "$EP" \
+              || { echo "cannot read the previous manifest: refusing to publish"; exit 1; }
             PREV_SEQ=$(php -r '$j = json_decode(file_get_contents("prev.json"), true); echo is_array($j) ? (int) ($j["seq"] ?? 0) : 0;')
             PREV_ROWS=$(php -r '$j = json_decode(file_get_contents("prev.json"), true); echo is_array($j) ? (int) ($j["rows"] ?? 0) : 0;')
             if [ "$PREV_SEQ" -lt 1 ]; then
               echo "previous manifest is unreadable or has an invalid seq: refusing to publish"; exit 1
             fi
-          elif [ "$CODE" = "404" ]; then
-            PREV_SEQ=0; PREV_ROWS=0
-          else
-            echo "cannot read previous manifest (HTTP $CODE): refusing to publish"; exit 1
           fi
           echo "PREV_SEQ=$PREV_SEQ" >> $GITHUB_ENV
           echo "PREV_ROWS=$PREV_ROWS" >> $GITHUB_ENV
